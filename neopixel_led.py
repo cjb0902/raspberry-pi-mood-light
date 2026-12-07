@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
-"""MCP3008 조도 센서 값으로 NeoPixel 8구 색상을 제어합니다.
+"""MCP3008 조도 센서와 버튼으로 NeoPixel 8구를 제어합니다.
 
 동작:
-- 밝음: 초록색 유지
-- 어두움: 빨강 -> 초록 -> 파랑 -> 보라를 각 10초씩 반복
-- 조도 센서: MCP3008 CH0 (채널 0)
+- 밝음: 초록색
+- 어두움: 노랑부터 시작, 버튼을 누를 때마다 흰색 -> 보라색 -> 하늘색 순환
+- 버튼 빠르게 두 번 누르기: NeoPixel 켜기/끄기
+- 조도 센서: MCP3008 CH0
+- 버튼: BCM GPIO23 (물리 핀 16), 내부 풀업 사용
 """
 
 import time
 
+import RPi.GPIO as GPIO
 import spidev
 from rpi_ws281x import Color, PixelStrip
 
@@ -28,19 +31,28 @@ SPI_DEVICE = 0
 SPI_SPEED_HZ = 1_000_000
 LIGHT_CHANNEL = 0     # LDR이 CH1에 연결되어 있으면 1로 변경
 
-# LDR 회로가 3.3V -> LDR -> CH0 노드 -> 10kΩ -> GND일 때:
+# 조도 판정값 (기존 350/450에서 상향)
+# LDR 회로가 3.3V -> LDR -> MCP3008 입력 노드 -> 10kΩ -> GND일 때
 # 밝을수록 ADC 값이 커집니다.
-DARK_THRESHOLD = 350
-BRIGHT_THRESHOLD = 450
+DARK_THRESHOLD = 600
+BRIGHT_THRESHOLD = 700
 READ_SAMPLES = 5
 
+# 버튼 설정
+BUTTON_PIN = 23       # BCM GPIO23, 물리 핀 16
+DEBOUNCE_SEC = 0.05
+DOUBLE_CLICK_SEC = 0.45
+
 COLOR_GREEN = Color(0, 255, 0)
+COLOR_BLUE = Color(0, 0, 255)
+COLOR_RED = Color(255, 0, 0)
 DARK_COLORS = (
-    ("빨강", Color(255, 0, 0)),
-    ("초록", Color(0, 255, 0)),
-    ("파랑", Color(0, 0, 255)),
+    ("노랑", Color(255, 160, 0)),
+    ("흰색", Color(160, 160, 160)),
     ("보라", Color(128, 0, 255)),
+    ("하늘색", Color(0, 160, 255)),
 )
+COLOR_OFF = Color(0, 0, 0)
 
 strip = PixelStrip(
     LED_COUNT,
@@ -76,77 +88,133 @@ def read_light_level(spi: spidev.SpiDev) -> int:
 
 
 def main() -> None:
-    """밝기 상태에 따라 NeoPixel 색상을 갱신합니다."""
+    """조도와 버튼 입력으로 NeoPixel 색상을 제어합니다."""
     spi = spidev.SpiDev()
     spi.open(SPI_BUS, SPI_DEVICE)
     spi.max_speed_hz = SPI_SPEED_HZ
     spi.mode = 0
 
+    GPIO.setmode(GPIO.BCM)
+    GPIO.setup(BUTTON_PIN, GPIO.IN, pull_up_down=GPIO.PUD_UP)
     strip.begin()
 
     is_dark = None
+    light_on = True
     color_index = 0
-    next_color_change = 0.0
+
+    # 버튼 디바운싱과 더블 클릭 판정 상태
+    raw_button_state = GPIO.input(BUTTON_PIN)
+    stable_button_state = raw_button_state
+    raw_state_changed_at = time.monotonic()
+    pending_click_at = None
+
     last_report = 0.0
 
+    def show_current_mode() -> None:
+        """현재 조도 모드와 켜짐 상태에 맞는 색을 표시합니다."""
+        if not light_on:
+            fill(COLOR_OFF)
+        elif is_dark:
+            name, color = DARK_COLORS[color_index]
+            fill(color)
+            print(f"어두움: {name}")
+        else:
+            # 이번 단계에서는 밝을 때 초록색으로 고정합니다.
+            fill(COLOR_GREEN)
+            print("밝음: 초록")
+
+    def handle_single_click() -> None:
+        """어두운 모드에서만 다음 색으로 이동합니다."""
+        nonlocal color_index
+        if not is_dark:
+            print("밝은 상태에서는 단일 버튼 입력으로 색을 바꾸지 않습니다.")
+            return
+
+        color_index = (color_index + 1) % len(DARK_COLORS)
+        if light_on:
+            name, color = DARK_COLORS[color_index]
+            fill(color)
+            print(f"어두움: {name}")
+        else:
+            print(f"조명 꺼짐: 다음에 켤 색은 {DARK_COLORS[color_index][0]}입니다.")
+
+    def handle_double_click() -> None:
+        """조명을 켜거나 끕니다."""
+        nonlocal light_on
+        light_on = not light_on
+        if light_on:
+            print("조명 켜짐")
+            show_current_mode()
+        else:
+            fill(COLOR_OFF)
+            print("조명 꺼짐")
+
     print("조도 무드등을 시작합니다. 종료하려면 Ctrl+C를 누르세요.")
+    print("어두울 때 한 번 누르면 색 변경, 빠르게 두 번 누르면 켜기/끄기입니다.")
+    print("밝을 때는 초록색으로 고정됩니다.")
+    print(f"어두움 기준 ADC < {DARK_THRESHOLD}, 밝음 복귀 기준 ADC >= {BRIGHT_THRESHOLD}")
 
     try:
         while True:
-            light_level = read_light_level(spi)
             now = time.monotonic()
+            light_level = read_light_level(spi)
 
-            # 초기 상태는 DARK_THRESHOLD를 기준으로 결정합니다.
+            # 첫 측정으로 현재 밝기 상태를 정합니다. 어두우면 노랑부터 시작합니다.
             if is_dark is None:
                 is_dark = light_level < DARK_THRESHOLD
-                if is_dark:
-                    color_index = 0
-                    fill(DARK_COLORS[color_index][1])
-                    next_color_change = now + 10
-                    print("어두움: 빨강")
-                else:
-                    fill(COLOR_GREEN)
-                    print("밝음: 초록")
+                color_index = 0
+                show_current_mode()
 
-            elif is_dark:
-                # 어두운 상태에서 충분히 밝아지면 초록색으로 전환합니다.
-                if light_level >= BRIGHT_THRESHOLD:
-                    is_dark = False
-                    fill(COLOR_GREEN)
-                    print("밝음: 초록")
-                elif now >= next_color_change:
-                    color_index = (color_index + 1) % len(DARK_COLORS)
-                    name, color = DARK_COLORS[color_index]
-                    fill(color)
-                    next_color_change = now + 10
-                    print(f"어두움: {name}")
+            elif is_dark and light_level >= BRIGHT_THRESHOLD:
+                is_dark = False
+                show_current_mode()
 
-            else:
-                # 밝은 상태에서 충분히 어두워지면 빨강부터 순환을 시작합니다.
-                if light_level <= DARK_THRESHOLD:
-                    is_dark = True
-                    color_index = 0
-                    name, color = DARK_COLORS[color_index]
-                    fill(color)
-                    next_color_change = now + 10
-                    print(f"어두움: {name}")
+            elif not is_dark and light_level <= DARK_THRESHOLD:
+                is_dark = True
+                color_index = 0
+                show_current_mode()
 
-            # 임계값 조정에 쓸 수 있도록 2초마다 ADC 값을 표시합니다.
+            # 버튼 상태 변화가 50ms 이상 유지된 경우에만 실제 입력으로 처리합니다.
+            current_raw_state = GPIO.input(BUTTON_PIN)
+            if current_raw_state != raw_button_state:
+                raw_button_state = current_raw_state
+                raw_state_changed_at = now
+
+            if (
+                raw_button_state != stable_button_state
+                and now - raw_state_changed_at >= DEBOUNCE_SEC
+            ):
+                stable_button_state = raw_button_state
+
+                # 풀업 입력은 버튼을 놓았을 때 HIGH가 됩니다. 놓는 순간 클릭으로 기록합니다.
+                if stable_button_state == GPIO.HIGH:
+                    if pending_click_at is not None and now - pending_click_at <= DOUBLE_CLICK_SEC:
+                        pending_click_at = None
+                        handle_double_click()
+                    else:
+                        pending_click_at = now
+
+            # 두 번째 클릭이 정해진 시간 안에 오지 않으면 단일 클릭으로 확정합니다.
+            if pending_click_at is not None and now - pending_click_at > DOUBLE_CLICK_SEC:
+                pending_click_at = None
+                handle_single_click()
+
             if now - last_report >= 2:
-                print(f"조도 ADC: {light_level}/1023")
+                state_text = "어두움" if is_dark else "밝음"
+                print(f"조도 ADC: {light_level}/1023 ({state_text})")
                 last_report = now
 
-            time.sleep(0.2)
+            time.sleep(0.02)
 
     except KeyboardInterrupt:
         print("\n사용자가 중지했습니다.")
 
     finally:
-        fill(Color(0, 0, 0))
+        fill(COLOR_OFF)
         spi.close()
-        print("NeoPixel을 끄고 SPI를 닫았습니다.")
+        GPIO.cleanup(BUTTON_PIN)
+        print("NeoPixel을 끄고 SPI와 버튼 GPIO를 정리했습니다.")
 
 
 if __name__ == "__main__":
     main()
-
