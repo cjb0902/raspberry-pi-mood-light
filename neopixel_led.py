@@ -11,6 +11,8 @@
 
 import time
 
+import adafruit_dht
+import board
 import RPi.GPIO as GPIO
 import spidev
 from rpi_ws281x import Color, PixelStrip
@@ -30,6 +32,10 @@ SPI_BUS = 0
 SPI_DEVICE = 0
 SPI_SPEED_HZ = 1_000_000
 LIGHT_CHANNEL = 0     # LDR이 CH1에 연결되어 있으면 1로 변경
+
+# DHT11 설정: BCM GPIO4, 물리 핀 7
+TEMPERATURE_PIN = board.D4
+TEMPERATURE_READ_INTERVAL_SEC = 2.0
 
 # 조도 판정값 (기존 350/450에서 상향)
 # LDR 회로가 3.3V -> LDR -> MCP3008 입력 노드 -> 10kΩ -> GND일 때
@@ -88,7 +94,7 @@ def read_light_level(spi: spidev.SpiDev) -> int:
 
 
 def main() -> None:
-    """조도와 버튼 입력으로 NeoPixel 색상을 제어합니다."""
+    """조도, 온도, 버튼 입력으로 NeoPixel 색상을 제어합니다."""
     spi = spidev.SpiDev()
     spi.open(SPI_BUS, SPI_DEVICE)
     spi.max_speed_hz = SPI_SPEED_HZ
@@ -96,11 +102,14 @@ def main() -> None:
 
     GPIO.setmode(GPIO.BCM)
     GPIO.setup(BUTTON_PIN, GPIO.IN, pull_up_down=GPIO.PUD_UP)
+    dht_device = adafruit_dht.DHT11(TEMPERATURE_PIN, use_pulseio=False)
     strip.begin()
 
     is_dark = None
     light_on = True
     color_index = 0
+    temperature_c = None
+    last_temperature_read = 0.0
 
     # 버튼 디바운싱과 더블 클릭 판정 상태
     raw_button_state = GPIO.input(BUTTON_PIN)
@@ -119,9 +128,19 @@ def main() -> None:
             fill(color)
             print(f"어두움: {name}")
         else:
-            # 이번 단계에서는 밝을 때 초록색으로 고정합니다.
-            fill(COLOR_GREEN)
-            print("밝음: 초록")
+            # 밝을 때는 DHT11 온도에 따라 색을 정합니다.
+            if temperature_c is None:
+                fill(COLOR_GREEN)
+                print("밝음: 온도 측정 대기 중 (초록색 임시 표시)")
+            elif temperature_c <= 19:
+                fill(COLOR_BLUE)
+                print(f"밝음: {temperature_c:.1f}°C, 파랑")
+            elif temperature_c >= 25:
+                fill(COLOR_RED)
+                print(f"밝음: {temperature_c:.1f}°C, 빨강")
+            else:
+                fill(COLOR_GREEN)
+                print(f"밝음: {temperature_c:.1f}°C, 초록")
 
     def handle_single_click() -> None:
         """어두운 모드에서만 다음 색으로 이동합니다."""
@@ -151,13 +170,25 @@ def main() -> None:
 
     print("조도 무드등을 시작합니다. 종료하려면 Ctrl+C를 누르세요.")
     print("어두울 때 한 번 누르면 색 변경, 빠르게 두 번 누르면 켜기/끄기입니다.")
-    print("밝을 때는 초록색으로 고정됩니다.")
+    print("밝을 때는 온도 기준: 19°C 이하 파랑, 20~24°C 초록, 25°C 이상 빨강입니다.")
     print(f"어두움 기준 ADC < {DARK_THRESHOLD}, 밝음 복귀 기준 ADC >= {BRIGHT_THRESHOLD}")
 
     try:
         while True:
             now = time.monotonic()
             light_level = read_light_level(spi)
+
+            # DHT11은 2초 간격으로 읽습니다. 읽기 실패 시 마지막 정상값을 유지합니다.
+            temperature_updated = False
+            if now - last_temperature_read >= TEMPERATURE_READ_INTERVAL_SEC:
+                last_temperature_read = now
+                try:
+                    new_temperature = dht_device.temperature
+                    if new_temperature is not None:
+                        temperature_c = float(new_temperature)
+                        temperature_updated = True
+                except RuntimeError as error:
+                    print(f"DHT11 읽기 재시도: {error}")
 
             # 첫 측정으로 현재 밝기 상태를 정합니다. 어두우면 노랑부터 시작합니다.
             if is_dark is None:
@@ -172,6 +203,9 @@ def main() -> None:
             elif not is_dark and light_level <= DARK_THRESHOLD:
                 is_dark = True
                 color_index = 0
+                show_current_mode()
+
+            elif temperature_updated and not is_dark and light_on:
                 show_current_mode()
 
             # 버튼 상태 변화가 50ms 이상 유지된 경우에만 실제 입력으로 처리합니다.
@@ -211,6 +245,7 @@ def main() -> None:
 
     finally:
         fill(COLOR_OFF)
+        dht_device.exit()
         spi.close()
         GPIO.cleanup(BUTTON_PIN)
         print("NeoPixel을 끄고 SPI와 버튼 GPIO를 정리했습니다.")
