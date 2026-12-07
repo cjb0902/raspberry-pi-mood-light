@@ -5,8 +5,11 @@
 - 밝음: 초록색
 - 어두움: 노랑부터 시작, 버튼을 누를 때마다 흰색 -> 보라색 -> 하늘색 순환
 - 버튼 빠르게 두 번 누르기: NeoPixel 켜기/끄기
+- 밝기 버튼: 밝기 1단 -> 2단 -> 3단 순환
 - 조도 센서: MCP3008 CH0
-- 버튼: BCM GPIO23 (물리 핀 16), 내부 풀업 사용
+- 색상/전원 버튼: BCM GPIO23 (물리 핀 16)
+- 밝기 버튼: BCM GPIO24 (물리 핀 18)
+- 버튼 입력은 내부 풀업 사용
 """
 
 import time
@@ -23,7 +26,8 @@ LED_COUNT = 8
 LED_PIN = 18          # BCM GPIO18, 물리 핀 12
 LED_FREQ_HZ = 800_000
 LED_DMA = 10
-LED_BRIGHTNESS = 20   # 0..255, 레벨 변환기 없이 시험하므로 낮은 밝기
+LED_BRIGHTNESS = 16   # 시작 밝기 1단
+BRIGHTNESS_LEVELS = (16, 40, 64)  # 1단, 2단, 3단 (최대값 제한)
 LED_INVERT = False
 LED_CHANNEL = 0
 
@@ -46,6 +50,7 @@ READ_SAMPLES = 5
 
 # 버튼 설정
 BUTTON_PIN = 23       # BCM GPIO23, 물리 핀 16
+BRIGHTNESS_BUTTON_PIN = 24  # BCM GPIO24, 물리 핀 18
 DEBOUNCE_SEC = 0.05
 DOUBLE_CLICK_SEC = 0.45
 
@@ -87,9 +92,9 @@ def read_mcp3008(spi: spidev.SpiDev, channel: int) -> int:
     return ((response[1] & 0b11) << 8) | response[2]
 
 
-def read_light_level(spi: spidev.SpiDev) -> int:
-    """여러 번 읽어 평균을 내어 조도 값을 안정화합니다."""
-    readings = [read_mcp3008(spi, LIGHT_CHANNEL) for _ in range(READ_SAMPLES)]
+def read_average(spi: spidev.SpiDev, channel: int, samples: int) -> int:
+    """MCP3008 값을 여러 번 읽어 평균을 반환합니다."""
+    readings = [read_mcp3008(spi, channel) for _ in range(samples)]
     return sum(readings) // len(readings)
 
 
@@ -102,12 +107,15 @@ def main() -> None:
 
     GPIO.setmode(GPIO.BCM)
     GPIO.setup(BUTTON_PIN, GPIO.IN, pull_up_down=GPIO.PUD_UP)
+    GPIO.setup(BRIGHTNESS_BUTTON_PIN, GPIO.IN, pull_up_down=GPIO.PUD_UP)
     dht_device = adafruit_dht.DHT11(TEMPERATURE_PIN, use_pulseio=False)
     strip.begin()
+    strip.setBrightness(BRIGHTNESS_LEVELS[0])
 
     is_dark = None
     light_on = True
     color_index = 0
+    brightness_index = 0
     temperature_c = None
     last_temperature_read = 0.0
 
@@ -116,6 +124,10 @@ def main() -> None:
     stable_button_state = raw_button_state
     raw_state_changed_at = time.monotonic()
     pending_click_at = None
+
+    raw_brightness_button_state = GPIO.input(BRIGHTNESS_BUTTON_PIN)
+    stable_brightness_button_state = raw_brightness_button_state
+    brightness_raw_state_changed_at = time.monotonic()
 
     last_report = 0.0
 
@@ -168,15 +180,29 @@ def main() -> None:
             fill(COLOR_OFF)
             print("조명 꺼짐")
 
+    def handle_brightness_click() -> None:
+        """밝기를 1단, 2단, 3단 순서로 바꿉니다."""
+        nonlocal brightness_index
+        brightness_index = (brightness_index + 1) % len(BRIGHTNESS_LEVELS)
+        strip.setBrightness(BRIGHTNESS_LEVELS[brightness_index])
+        print(
+            f"밝기 단계: {brightness_index + 1}/3 "
+            f"({BRIGHTNESS_LEVELS[brightness_index]}/255)"
+        )
+        if light_on:
+            show_current_mode()
+
     print("조도 무드등을 시작합니다. 종료하려면 Ctrl+C를 누르세요.")
     print("어두울 때 한 번 누르면 색 변경, 빠르게 두 번 누르면 켜기/끄기입니다.")
+    print("추가 밝기 버튼을 누르면 밝기가 1단 -> 2단 -> 3단 순서로 바뀝니다.")
     print("밝을 때는 온도 기준: 19°C 이하 파랑, 20~24°C 초록, 25°C 이상 빨강입니다.")
+    print(f"현재 밝기 단계: 1/3 ({BRIGHTNESS_LEVELS[0]}/255)")
     print(f"어두움 기준 ADC < {DARK_THRESHOLD}, 밝음 복귀 기준 ADC >= {BRIGHT_THRESHOLD}")
 
     try:
         while True:
             now = time.monotonic()
-            light_level = read_light_level(spi)
+            light_level = read_average(spi, LIGHT_CHANNEL, READ_SAMPLES)
 
             # DHT11은 2초 간격으로 읽습니다. 읽기 실패 시 마지막 정상값을 유지합니다.
             temperature_updated = False
@@ -233,6 +259,20 @@ def main() -> None:
                 pending_click_at = None
                 handle_single_click()
 
+            # 두 번째 버튼은 밝기 단계를 순환합니다.
+            current_raw_brightness_state = GPIO.input(BRIGHTNESS_BUTTON_PIN)
+            if current_raw_brightness_state != raw_brightness_button_state:
+                raw_brightness_button_state = current_raw_brightness_state
+                brightness_raw_state_changed_at = now
+
+            if (
+                raw_brightness_button_state != stable_brightness_button_state
+                and now - brightness_raw_state_changed_at >= DEBOUNCE_SEC
+            ):
+                stable_brightness_button_state = raw_brightness_button_state
+                if stable_brightness_button_state == GPIO.HIGH:
+                    handle_brightness_click()
+
             if now - last_report >= 2:
                 state_text = "어두움" if is_dark else "밝음"
                 print(f"조도 ADC: {light_level}/1023 ({state_text})")
@@ -247,7 +287,7 @@ def main() -> None:
         fill(COLOR_OFF)
         dht_device.exit()
         spi.close()
-        GPIO.cleanup(BUTTON_PIN)
+        GPIO.cleanup([BUTTON_PIN, BRIGHTNESS_BUTTON_PIN])
         print("NeoPixel을 끄고 SPI와 버튼 GPIO를 정리했습니다.")
 
 
